@@ -16,6 +16,7 @@ ANDROID_SERIAL=${ANDROID_SERIAL:-}
 AUDIOSOURCE_PORT=${AUDIOSOURCE_PORT:-8379}
 AUDIOSOURCE_OSS_FEED=${AUDIOSOURCE_OSS_FEED:-/dev/dsp.android.feed}
 AUDIOSOURCE_GAIN=${AUDIOSOURCE_GAIN:-1.0}
+AUDIOSOURCE_CODE_FILE=${AUDIOSOURCE_CODE_FILE:-"${XDG_CONFIG_HOME:-$HOME/.config}/audiosource/code"}
 
 PYSOCAT="$(cat <<EOF
 import fcntl
@@ -208,7 +209,6 @@ run() {
 	local network=0
 	local host="${AUDIOSOURCE_HOST:-}"
 	local code="${AUDIOSOURCE_CODE:-}"
-	local args=("$@")
 
 	while getopts 'rnH:c:' opt; do
 		case "$opt" in
@@ -246,8 +246,16 @@ run() {
 			echo "[+] Using default gateway $host (phone hotspot)"
 		fi
 
+		# The phone keeps its pairing code, so ask once and remember it.
+		if [ -z "$code" ] && [ -s "$AUDIOSOURCE_CODE_FILE" ]; then
+			code="$(cat "$AUDIOSOURCE_CODE_FILE")"
+		fi
+
 		if [ -z "$code" ]; then
 			read -r -p 'Pairing code (shown in the phone notification): ' code
+			mkdir -p "$(dirname "$AUDIOSOURCE_CODE_FILE")"
+			(umask 077 && printf '%s\n' "$code" > "$AUDIOSOURCE_CODE_FILE")
+			echo "[+] Saved pairing code to $AUDIOSOURCE_CODE_FILE"
 		fi
 
 		# Pass the resolved settings on to restarted runs.
@@ -255,18 +263,33 @@ run() {
 	fi
 
 	if [ "$restart" -eq 1 ]; then
+		# Host and code are exported above; only the mode needs passing on.
 		local rest=()
-		local a
-		for a in "${args[@]}"; do
-			[ "$a" = '-r' ] || rest+=("$a")
-		done
+		[ "$network" -eq 1 ] && rest=(-n)
 		while true; do
-			"$0" run "${rest[@]}" || [ "$?" -eq 130 ] && exit 130
+			local rc=0
+			"$0" run "${rest[@]}" || rc=$?
+			# 130: interrupted, 3: pairing code rejected
+			case "$rc" in 130|3) exit "$rc" ;; esac
 			sleep 1
 		done
 	fi
 
 	[ "$network" -eq 1 ] || _require adb || return "$?"
+
+	if [ "$network" -eq 1 ] && command -v nc &> /dev/null; then
+		if ! nc -z -w 3 "$host" "$AUDIOSOURCE_PORT" 2> /dev/null; then
+			echo "Error: $host:$AUDIOSOURCE_PORT not reachable; is Audio Source open on the phone?"
+			return 1
+		fi
+
+		# A wrong code makes the phone hang up without sending audio.
+		if [ "$(printf '%s\n' "$code" | nc -w 3 "$host" "$AUDIOSOURCE_PORT" 2> /dev/null | head -c 1 | wc -c)" -eq 0 ]; then
+			rm -f "$AUDIOSOURCE_CODE_FILE"
+			echo 'Error: Pairing code rejected (saved code forgotten); run again to enter the new one'
+			return 3
+		fi
+	fi
 
 	trap 'exit 130' INT TERM
 
@@ -351,7 +374,8 @@ main_help() {
 		   AUDIOSOURCE_PROFILE   Build profile (debug or release, default: build)
 		   AUDIOSOURCE_NAME      Name of the PulseAudio source (default: android-<serial-hash>)
 		   AUDIOSOURCE_HOST      Phone address for network mode (implies -n)
-		   AUDIOSOURCE_CODE      Pairing code for network mode
+		   AUDIOSOURCE_CODE      Pairing code for network mode (asked once, then saved)
+		   AUDIOSOURCE_CODE_FILE Where the pairing code is saved (default: ~/.config/audiosource/code)
 		   AUDIOSOURCE_PORT      TCP port (default: 8379)
 		   AUDIOSOURCE_OSS_FEED  FreeBSD: virtual_oss device to feed (default: /dev/dsp.android.feed)
 		   AUDIOSOURCE_GAIN      FreeBSD: volume multiplier (default: 1.0)
