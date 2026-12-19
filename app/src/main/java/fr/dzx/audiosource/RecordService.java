@@ -7,18 +7,29 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.IBinder;
+import android.text.TextUtils;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 public class RecordService extends Service {
@@ -32,7 +43,11 @@ public class RecordService extends Service {
     private static final int DEFAULT_CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO;
     private static final int DEFAULT_AUDIO_ENCODING = AudioFormat.ENCODING_PCM_16BIT;
 
+    private static final String PREFS = "audiosource";
+    private static final String PREF_CODE = "pairing_code";
+
     private Thread recorderThread;
+    private Thread tcpThread;
 
     public static void start(Context context) {
         Intent intent = new Intent(context, RecordService.class).setAction(ACTION_RECORD);
@@ -91,8 +106,15 @@ public class RecordService extends Service {
             return START_NOT_STICKY;
         }
 
-        recorderThread = new RecordThread(this, recorder);
+        Streamer streamer = new Streamer(this, recorder);
+
+        recorderThread = new RecordThread(streamer);
         recorderThread.start();
+
+        tcpThread = new TcpRecordThread(streamer, getPairingCode());
+        tcpThread.start();
+
+        showNotificationListening();
 
         return START_NOT_STICKY;
     }
@@ -116,14 +138,29 @@ public class RecordService extends Service {
             recorderThread = null;
         }
 
+        if (tcpThread != null) {
+            tcpThread.interrupt();
+
+            try {
+                tcpThread.join();
+            } catch (InterruptedException e) {
+                Log.e(App.TAG, "TcpRecordThread.join", e);
+            }
+
+            tcpThread = null;
+        }
+
         stopForeground(true);
     }
 
     protected void showNotificationListening() {
+        String text = getString(R.string.notification_waiting_network,
+                getPairingCode(), describeAddresses());
         Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .addAction(createStopAction())
                 .setContentTitle(getString(R.string.app_name))
-                .setContentText(getText(R.string.notification_waiting))
+                .setContentText(text)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
                 .setSmallIcon(R.drawable.ic_microphone)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .build();
@@ -140,6 +177,41 @@ public class RecordService extends Service {
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .build();
         getNotificationManager().notify(NOTIFICATION_ID, notification);
+    }
+
+    // Random 6-digit code, generated once and kept across restarts.
+    private String getPairingCode() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String code = prefs.getString(PREF_CODE, null);
+
+        if (code == null) {
+            code = String.format(Locale.ROOT, "%06d", new SecureRandom().nextInt(1000000));
+            prefs.edit().putString(PREF_CODE, code).apply();
+        }
+
+        return code;
+    }
+
+    // IPv4 addresses the TCP server can be reached on, e.g. "10.138.8.57:8379".
+    private static String describeAddresses() {
+        List<String> list = new ArrayList<>();
+
+        try {
+            for (NetworkInterface iface : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!iface.isUp() || iface.isLoopback()) {
+                    continue;
+                }
+                for (InetAddress addr : Collections.list(iface.getInetAddresses())) {
+                    if (addr instanceof Inet4Address && addr.isSiteLocalAddress()) {
+                        list.add(addr.getHostAddress() + ":" + TcpRecordThread.PORT);
+                    }
+                }
+            }
+        } catch (SocketException e) {
+            Log.e(App.TAG, "getNetworkInterfaces", e);
+        }
+
+        return list.isEmpty() ? "no network" : TextUtils.join(", ", list);
     }
 
     private NotificationManagerCompat getNotificationManager() {

@@ -1,6 +1,5 @@
 package fr.dzx.audiosource;
 
-import android.media.AudioRecord;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
@@ -10,20 +9,16 @@ import android.util.Log;
 
 import java.io.IOException;
 
+// Serves audio on an abstract local socket, reachable through `adb forward`.
 public class RecordThread extends Thread {
-    private static final int SAMPLE_RATE = 44100;
-    private static final int CHANNELS = 1;
-
     private static final String SOCKET_NAME = "audiosource";
 
-    private final RecordService service;
-    private final AudioRecord recorder;
+    private final Streamer streamer;
 
     private volatile LocalServerSocket serverSocket;
 
-    RecordThread(RecordService service, AudioRecord recorder) {
-        this.service = service;
-        this.recorder = recorder;
+    RecordThread(Streamer streamer) {
+        this.streamer = streamer;
     }
 
     @Override
@@ -32,35 +27,18 @@ public class RecordThread extends Thread {
             serverSocket = new LocalServerSocket(SOCKET_NAME);
         } catch (IOException e) {
             Log.e(App.TAG, "LocalServerSocket (bind)", e);
+            return;
         }
 
         while (!Thread.currentThread().isInterrupted()) {
-            service.showNotificationListening();
-
             try (LocalSocket socket = serverSocket.accept()) {
                 if (Thread.currentThread().isInterrupted()) {
                     break;
                 }
 
-                service.showNotificationEstablished();
-                recorder.startRecording();
-
-                int BUFFER_MS = 15; // Do not buffer more than BUFFER_MS milliseconds
-                byte[] buf = new byte[SAMPLE_RATE * CHANNELS * BUFFER_MS / 1000];
-
-                while (!Thread.currentThread().isInterrupted()) {
-                    int r = recorder.read(buf, 0, buf.length);
-
-                    if (r < 0) {
-                        break;
-                    }
-
-                    socket.getOutputStream().write(buf, 0, r);
-                }
+                streamer.stream(socket.getOutputStream());
             } catch (IOException e) {
                 Log.e(App.TAG, "LocalSocket", e);
-            } finally {
-                recorder.stop();
             }
         }
 
@@ -73,6 +51,10 @@ public class RecordThread extends Thread {
 
     public void interrupt() {
         super.interrupt();
+
+        if (serverSocket == null) {
+            return;
+        }
 
         if (Build.VERSION.SDK_INT >= 21) {
             // Manually shutdown the FD to interrupt accept

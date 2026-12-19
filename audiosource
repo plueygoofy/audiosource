@@ -13,6 +13,9 @@ fi
 AUDIOSOURCE_APK=${AUDIOSOURCE_APK:-"$AUDIOSOURCE_DEFAULT_APK"}
 AUDIOSOURCE_PKG='fr.dzx.audiosource'
 ANDROID_SERIAL=${ANDROID_SERIAL:-}
+AUDIOSOURCE_PORT=${AUDIOSOURCE_PORT:-8379}
+AUDIOSOURCE_OSS_FEED=${AUDIOSOURCE_OSS_FEED:-/dev/dsp.android.feed}
+AUDIOSOURCE_GAIN=${AUDIOSOURCE_GAIN:-1.0}
 
 PYSOCAT="$(cat <<EOF
 import fcntl
@@ -45,15 +48,21 @@ def socat(inp, out):
         except BlockingIOError:
             pass
 
-def main(sock_name, pipe_name):
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect('\0' + sock_name)
+def main(args):
+    if args[0] == 'tcp':
+        host, port, code, pipe_name = args[1:]
+        sock = socket.create_connection((host, int(port)))
+        sock.sendall(code.encode() + b'\n')
+    else:
+        sock_name, pipe_name = args
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect('\0' + sock_name)
 
     with open(pipe_name, 'wb') as fifo:
         socat(sock, fifo)
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2])
+    main(sys.argv[1:])
 EOF
 )"
 
@@ -104,42 +113,30 @@ _unload() {
 	done
 }
 
-run() {
-	local opt
+_default_gateway() {
+	case "$(uname -s)" in
+		Linux)
+			ip route show default 2>/dev/null | awk '{ print $3; exit }'
+			;;
+		*)
+			route -n get default 2>/dev/null | awk '/gateway:/ { print $2 }'
+			;;
+	esac
+}
 
-	while getopts 'r' opt; do
-		case "$opt" in
-			r)
-				while true; do
-					"$0" run || [ "$?" -eq 130 ] && exit 130
-					sleep 1
-				done
-				;;
-			*)
-				echo "Error: Invalid option '-$OPTARG' or missing argument"
-				main_help
-				return 2
-		esac
-	done
+_require() {
+	local cmd
 
-	shift $((OPTIND-1))
-
-	for cmd in adb pactl python3; do
-		if ! command -v $cmd &> /dev/null; then
+	for cmd in "$@"; do
+		if ! command -v "$cmd" &> /dev/null; then
 			echo "Error: $cmd not found"
 			return 1
 		fi
 	done
+}
 
-	trap 'rc=$?; _unload; exit $rc' EXIT
-	trap 'exit 130' INT TERM
-
-	_unload
-
-	echo '[+] Loading PulseAudio module'
-
-	pactl load-module module-pipe-source source_name="$AUDIOSOURCE_NAME" channels=1 format=s16 rate=44100 file="/tmp/$AUDIOSOURCE_NAME"
-
+# Start the app through ADB, granting its permissions if needed.
+_adb_start() {
 	echo "[+] Waiting for device $ANDROID_SERIAL"
 
 	adb wait-for-device
@@ -170,12 +167,149 @@ run() {
 	echo '[+] Starting Audio Source'
 
 	adb shell am start fr.dzx.audiosource/.MainActivity
+}
 
-	echo "[+] Forwarding audio to $AUDIOSOURCE_NAME"
+_freebsd_help() {
+	cat <<-EOF
+		Error: OSS device '$AUDIOSOURCE_OSS_FEED' not found.
 
-	adb forward localabstract:"$AUDIOSOURCE_NAME" localabstract:audiosource
-	sleep 1
-	python3 -c "$PYSOCAT" "$AUDIOSOURCE_NAME" "/tmp/$AUDIOSOURCE_NAME"
+		Audio Source feeds a virtual_oss(8) device that applications record from.
+		Add this to /etc/rc.conf, then run 'service virtual_oss start' as root:
+
+		   virtual_oss_enable="YES"
+		   virtual_oss_configs="android"
+		   virtual_oss_android="-S -C 2 -c 2 -r 48000 -b 16 -s 8ms -P /dev/null -R /dev/null -c 1 -m 1,1 -d dsp.android.feed -c 1 -m 0,0 -d dsp.android -M x,1,0,0,0,0 -t vdsp.android.ctl"
+
+		Applications can then record from /dev/dsp.android. To make it the
+		default microphone for OSS programs, point them at that device, or set
+		AUDIODEV=/dev/dsp.android in their environment.
+	EOF
+}
+
+# Stream raw audio (s16le, 44.1 kHz, mono) from the phone into the OSS feed device.
+_freebsd_stream() {
+	local feed=( ffmpeg -hide_banner -loglevel error -nostdin
+		-fflags nobuffer -probesize 32 -analyzeduration 0
+		-f s16le -ar 44100 -ac 1 -i pipe:0
+		-af "volume=$AUDIOSOURCE_GAIN" -ar 48000 -ac 1 -f oss "$AUDIOSOURCE_OSS_FEED" )
+
+	if [ -n "$host" ]; then
+		printf '%s\n' "$code" | nc "$host" "$AUDIOSOURCE_PORT" | "${feed[@]}"
+	else
+		adb forward tcp:"$AUDIOSOURCE_PORT" localabstract:audiosource > /dev/null
+		sleep 1
+		nc -d 127.0.0.1 "$AUDIOSOURCE_PORT" | "${feed[@]}"
+	fi
+}
+
+run() {
+	local opt
+	local restart=0
+	local network=0
+	local host="${AUDIOSOURCE_HOST:-}"
+	local code="${AUDIOSOURCE_CODE:-}"
+	local args=("$@")
+
+	while getopts 'rnH:c:' opt; do
+		case "$opt" in
+			r)
+				restart=1
+				;;
+			n)
+				network=1
+				;;
+			H)
+				network=1
+				host="$OPTARG"
+				;;
+			c)
+				code="$OPTARG"
+				;;
+			*)
+				echo "Error: Invalid option '-$OPTARG' or missing argument"
+				main_help
+				return 2
+		esac
+	done
+
+	shift $((OPTIND-1))
+
+	[ -n "$host" ] && network=1
+
+	if [ "$network" -eq 1 ]; then
+		if [ -z "$host" ]; then
+			host="$(_default_gateway)"
+			if [ -z "$host" ]; then
+				echo 'Error: No default gateway; pass the phone address with -H HOST'
+				return 1
+			fi
+			echo "[+] Using default gateway $host (phone hotspot)"
+		fi
+
+		if [ -z "$code" ]; then
+			read -r -p 'Pairing code (shown in the phone notification): ' code
+		fi
+
+		# Pass the resolved settings on to restarted runs.
+		export AUDIOSOURCE_HOST="$host" AUDIOSOURCE_CODE="$code"
+	fi
+
+	if [ "$restart" -eq 1 ]; then
+		local rest=()
+		local a
+		for a in "${args[@]}"; do
+			[ "$a" = '-r' ] || rest+=("$a")
+		done
+		while true; do
+			"$0" run "${rest[@]}" || [ "$?" -eq 130 ] && exit 130
+			sleep 1
+		done
+	fi
+
+	[ "$network" -eq 1 ] || _require adb || return "$?"
+
+	trap 'exit 130' INT TERM
+
+	case "$(uname -s)" in
+		Linux)
+			_require pactl python3 || return "$?"
+
+			trap 'rc=$?; _unload; exit $rc' EXIT
+
+			_unload
+
+			echo '[+] Loading PulseAudio module'
+
+			pactl load-module module-pipe-source source_name="$AUDIOSOURCE_NAME" channels=1 format=s16 rate=44100 file="/tmp/$AUDIOSOURCE_NAME"
+
+			if [ "$network" -eq 1 ]; then
+				echo "[+] Forwarding audio from $host:$AUDIOSOURCE_PORT to $AUDIOSOURCE_NAME"
+				python3 -c "$PYSOCAT" tcp "$host" "$AUDIOSOURCE_PORT" "$code" "/tmp/$AUDIOSOURCE_NAME"
+			else
+				_adb_start || return "$?"
+				echo "[+] Forwarding audio to $AUDIOSOURCE_NAME"
+				adb forward localabstract:"$AUDIOSOURCE_NAME" localabstract:audiosource
+				sleep 1
+				python3 -c "$PYSOCAT" "$AUDIOSOURCE_NAME" "/tmp/$AUDIOSOURCE_NAME"
+			fi
+			;;
+		FreeBSD)
+			_require nc ffmpeg || return "$?"
+
+			if ! [ -c "$AUDIOSOURCE_OSS_FEED" ]; then
+				_freebsd_help
+				return 1
+			fi
+
+			[ "$network" -eq 1 ] || _adb_start || return "$?"
+
+			echo "[+] Forwarding audio from ${host:-adb}:$AUDIOSOURCE_PORT to $AUDIOSOURCE_OSS_FEED"
+			_freebsd_stream
+			;;
+		*)
+			echo "Error: Unsupported OS '$(uname -s)'"
+			return 1
+	esac
 }
 
 volume() {
@@ -183,6 +317,10 @@ volume() {
 		echo 'Error: Missing volume level'
 		main_help
 		return 2
+	fi
+	if [ "$(uname -s)" != 'Linux' ]; then
+		echo 'Error: volume needs PulseAudio; on FreeBSD set AUDIOSOURCE_GAIN (for example 2.5) before run'
+		return 1
 	fi
 	pactl set-source-volume "$AUDIOSOURCE_NAME" "$1"
 }
@@ -199,16 +337,25 @@ main_help() {
 
 		   build         Build Audio Source APK
 		   install       Install Audio Source to Android device
-		   run [-r]      Run Audio Source and start forwarding
+		   run [-r] [-n] [-H HOST] [-c CODE]
+		                 Run Audio Source and start forwarding
 		                 (-r will automatically restart)
-		   volume LEVEL  Set volume to LEVEL (for example, 250%)
+		                 (-n connects over Wi-Fi/hotspot instead of ADB; the
+		                  phone is the default gateway unless -H HOST is given;
+		                  CODE is the pairing code shown in the notification)
+		   volume LEVEL  Set volume to LEVEL (for example, 250%, Linux only)
 
 		Environment:
 
-		   AUDIOSOURCE_APK      APK path (default: app/build/outputs/apk/\$profile/app-\$profile.apk)
-		   AUDIOSOURCE_PROFILE  Build profile (debug or release, default: build)
-		   AUDIOSOURCE_NAME     Name of the PulseAudio source (default: android-<serial-hash>)
-		   ANDROID_SERIAL       Device serial number to connect to (default: unset)
+		   AUDIOSOURCE_APK       APK path (default: app/build/outputs/apk/\$profile/app-\$profile.apk)
+		   AUDIOSOURCE_PROFILE   Build profile (debug or release, default: build)
+		   AUDIOSOURCE_NAME      Name of the PulseAudio source (default: android-<serial-hash>)
+		   AUDIOSOURCE_HOST      Phone address for network mode (implies -n)
+		   AUDIOSOURCE_CODE      Pairing code for network mode
+		   AUDIOSOURCE_PORT      TCP port (default: 8379)
+		   AUDIOSOURCE_OSS_FEED  FreeBSD: virtual_oss device to feed (default: /dev/dsp.android.feed)
+		   AUDIOSOURCE_GAIN      FreeBSD: volume multiplier (default: 1.0)
+		   ANDROID_SERIAL        Device serial number to connect to (default: unset)
 	EOF
 }
 

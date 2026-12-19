@@ -2,17 +2,19 @@ apply plugin: 'com.android.application'
 
 android {
     namespace 'fr.dzx.audiosource'
+    def keystorePropertiesFile = rootProject.file("keystore.properties")
 
     signingConfigs {
-        release {
-            def keystorePropertiesFile = rootProject.file("keystore.properties")
-            def keystoreProperties = new Properties()
-            keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+        if (keystorePropertiesFile.exists()) {
+            release {
+                def keystoreProperties = new Properties()
+                keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 
-            storeFile file(keystoreProperties['storeFile'])
-            storePassword keystoreProperties['storePassword']
-            keyAlias keystoreProperties['keyAlias']
-            keyPassword keystoreProperties['keyPassword']
+                storeFile file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
         }
     }
 
@@ -25,7 +27,9 @@ android {
         versionName '1.5'
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        signingConfig signingConfigs.release
+        if (keystorePropertiesFile.exists()) {
+            signingConfig signingConfigs.release
+        }
 
         vectorDrawables {
           useSupportLibrary true
